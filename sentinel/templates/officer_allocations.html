@@ -20,8 +20,41 @@
   </div>
 </form>
 {% if results %}
+{% set summary = results[0].strategy_summary %}
+<div class="row g-3 mb-3">
+  {% for strategy, label in [
+    ('baseline', 'Proportional baseline'),
+    ('equity', 'Equity-weighted'),
+    ('weighted_proportional', 'Weighted-proportional'),
+    ('no_floor', 'No-floor'),
+    ('hybrid', 'Hybrid access floor')
+  ] %}
+  <div class="col-md-4 col-xl">
+    <div class="card h-100">
+      <div class="card-body">
+        <h6 class="card-title">{{ label }}</h6>
+        <div>VWC: {{ '%.3f'|format(summary[strategy].vwc) }}</div>
+        <div>Minimum coverage: {{ '%.1f'|format(summary[strategy].min_coverage * 100) }}%</div>
+        <div>Zero-allocation camps: {{ summary[strategy].zero_allocation_camps }}</div>
+        <div>Constraint violations: {{ summary[strategy].supply_violations + summary[strategy].demand_violations }}</div>
+      </div>
+    </div>
+  </div>
+  {% endfor %}
+</div>
+{% if summary.no_floor.zero_allocation_camps > summary.equity.zero_allocation_camps %}
+<div class="alert alert-warning" role="alert">
+  The no-floor method improves or changes VWC without guaranteeing camp access:
+  {{ summary.no_floor.zero_allocation_camps }} camps with positive demand receive no supplies.
+</div>
+{% endif %}
+{% if summary.hybrid.supply_violations or summary.hybrid.demand_violations %}
+<div class="alert alert-danger" role="alert">
+  The hybrid allocation violated a supply or camp-demand constraint. Do not approve this recommendation.
+</div>
+{% endif %}
 <table class="table table-striped">
-  <thead><tr><th>Camp</th><th>Priority</th><th>Demand</th><th>Recommended</th><th>Baseline</th><th>Coverage</th><th>Rank</th><th>Reason</th></tr></thead>
+  <thead><tr><th>Camp</th><th>Priority</th><th>Demand</th><th>Equity-weighted</th><th>Baseline</th><th>Weighted-proportional</th><th>No-floor</th><th>Hybrid</th><th>Coverage</th><th>Rank</th><th>Reason</th></tr></thead>
   <tbody>
     {% for row in results %}
     <tr>
@@ -30,7 +63,10 @@
       <td>{{ '%.2f'|format(row.demand) }}</td>
       <td>{{ '%.2f'|format(row.recommended_qty) }}</td>
       <td>{{ '%.2f'|format(row.baseline_qty) }}</td>
-      <td>{{ '%.2f'|format(row.coverage) }}</td>
+      <td>{{ '%.2f'|format(row.weighted_proportional_qty) }}</td>
+      <td>{{ '%.2f'|format(row.no_floor_qty) }}</td>
+      <td>{{ '%.2f'|format(row.hybrid_qty) }}</td>
+      <td>{{ '%.1f'|format(row.coverage * 100) }}%</td>
       <td>{{ row.rank }}</td>
       <td>{{ row.reason }}</td>
     </tr>

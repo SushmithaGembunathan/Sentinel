@@ -7,6 +7,7 @@ resource_count,4
 resources,food|water|medical|infant_supplies
 supply_levels,0.4|0.6|0.8
 allocation_floor,0.2
+hybrid_minimum_coverage,0.05
 planning_horizon_days,3
 random_seed_for_per_camp_output,42
 group_weight_base,1.0

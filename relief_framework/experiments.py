@@ -13,6 +13,8 @@ from . import config
 from .allocation import (
     allocate_baseline,
     allocate_equity,
+    allocate_hybrid,
+    HYBRID_MINIMUM_COVERAGE,
     allocate_weighted_proportional,
     demand,
     priority_scores,
@@ -22,13 +24,23 @@ from .integrity import (
     INFLATION_MULTIPLIER,
     MODIFIED_ZSCORE_THRESHOLD,
     IncrementalIntegrityChecker,
+    LOG_AMOUNT_FALSE_POSITIVE_RATE,
+    calibrate_log_amount_thresholds,
+    detect_calibrated_log_amounts,
     detect_duplicate_payments,
     detect_missing_assessment,
     detect_modified_zscore_outliers,
     detect_zscore_outliers,
     inject_anomalies,
 )
-from .metrics import base_group_coverage, min_coverage, vwc
+from .metrics import (
+    allocation_constraint_violations,
+    base_group_coverage,
+    min_coverage,
+    min_positive_coverage,
+    vwc,
+    zero_allocation_camps,
+)
 from .simulate import generate_camps
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -51,15 +63,24 @@ def _record_metrics(camps: pd.DataFrame, resource: str, supply: float) -> dict[s
         "proposed": allocate_equity(camps, resource, supply),
         "weighted_proportional": allocate_weighted_proportional(camps, resource, supply),
         "proposed_no_floor": allocate_equity(camps, resource, supply, floor=0.0),
+        "hybrid": allocate_hybrid(
+            camps,
+            resource,
+            supply,
+            minimum_coverage=HYBRID_MINIMUM_COVERAGE,
+        ),
     }
     return {
         method: {
             "vwc": vwc(camps, allocation),
             "min_coverage": min_coverage(allocation),
+            "min_positive_coverage": min_positive_coverage(allocation),
             "base_coverage": base_group_coverage(camps, allocation),
-            "zero_coverage_camps": int(
-                ((allocation["D"] > 0) & (allocation["coverage"] == 0)).sum()
-            ),
+            "zero_allocation_camps": zero_allocation_camps(allocation),
+            "zero_allocation_pct": 100.0
+            * zero_allocation_camps(allocation)
+            / max(int((allocation["D"] > 0).sum()), 1),
+            **allocation_constraint_violations(allocation, supply),
             "allocation": allocation,
         }
         for method, allocation in allocations.items()
@@ -132,6 +153,23 @@ def _build_integrity_dataset(
             "date": dates,
         }
     )
+    for duplicate_index in range(900, 915):
+        source_index = duplicate_index - 900
+        payments.loc[duplicate_index, "beneficiary_id"] = payments.loc[
+            source_index, "beneficiary_id"
+        ]
+        payments.loc[duplicate_index, "camp_id"] = payments.loc[
+            source_index, "camp_id"
+        ]
+        payments.loc[duplicate_index, "amount"] = payments.loc[
+            source_index, "amount"
+        ]
+        payments.loc[duplicate_index, "damage_category"] = payments.loc[
+            source_index, "damage_category"
+        ]
+        payments.loc[duplicate_index, "date"] = payments.loc[
+            source_index, "date"
+        ] + pd.Timedelta(days=1)
     assessments = pd.DataFrame(
         {
             "assessment_id": payments["assessment_id"],
@@ -196,6 +234,7 @@ def run_integrity_experiments() -> tuple[pd.DataFrame, pd.DataFrame]:
     overlap_excess_total = 0
     clean_false_positives = 0
     clean_record_count = 0
+    clean_false_positives_by_rule = dict.fromkeys(ANOMALY_TYPES, 0)
     pair_totals = {"injected": 0, "tp": 0, "fp": 0, "fn": 0}
     rule_counts = {
         rule: {"injected": 0, "tp": 0, "fp": 0, "fn": 0}
@@ -204,7 +243,12 @@ def run_integrity_experiments() -> tuple[pd.DataFrame, pd.DataFrame]:
     union_counts = {"injected": 0, "tp": 0, "fp": 0, "fn": 0}
     outlier_totals = {
         method: {"injected": 0, "tp": 0, "fp": 0, "fn": 0}
-        for method in ("z_score", "modified_z_score")
+        for method in (
+            "z_score",
+            "modified_z_score",
+            "calibrated_log",
+            "combined",
+        )
     }
 
     for seed in SEEDS:
@@ -226,14 +270,24 @@ def run_integrity_experiments() -> tuple[pd.DataFrame, pd.DataFrame]:
             )
         payments = inject_anomalies(clean, rng=_seeded_rng(seed + 1000), rates=ANOMALY_RATES)
         payments = payments.reset_index(drop=True)
+        calibration_data, _ = _build_integrity_dataset(seed + 10_000)
+        calibrated_thresholds = calibrate_log_amount_thresholds(
+            calibration_data,
+            false_positive_rate=LOG_AMOUNT_FALSE_POSITIVE_RATE,
+        )
+        zscore_flags = set(detect_zscore_outliers(payments)[0])
+        modified_flags = set(detect_modified_zscore_outliers(payments)[0])
+        calibrated_flags = set(
+            detect_calibrated_log_amounts(payments, calibrated_thresholds)[0]
+        )
+        combined_amount_flags = zscore_flags | modified_flags | calibrated_flags
         flags = {
             "duplicate": set(detect_duplicate_payments(payments)[0]),
             "missing_assessment": set(
                 detect_missing_assessment(payments, assessments)[0]
             ),
-            "inflated_amount": set(detect_zscore_outliers(payments)[0]),
+            "inflated_amount": combined_amount_flags,
         }
-        modified_flags = set(detect_modified_zscore_outliers(payments)[0])
         truth_by_rule = {
             rule: set(
                 payments.loc[
@@ -262,6 +316,11 @@ def run_integrity_experiments() -> tuple[pd.DataFrame, pd.DataFrame]:
                 rule_counts[rule][key] += value
             precision = counts["tp"] / (counts["tp"] + counts["fp"]) if counts["tp"] + counts["fp"] else 0.0
             recall = counts["tp"] / (counts["tp"] + counts["fn"]) if counts["tp"] + counts["fn"] else 0.0
+            f1 = (
+                2 * precision * recall / (precision + recall)
+                if precision + recall
+                else 0.0
+            )
             records.append(
                 {
                     "seed": seed,
@@ -269,6 +328,8 @@ def run_integrity_experiments() -> tuple[pd.DataFrame, pd.DataFrame]:
                     **counts,
                     "precision": precision,
                     "recall": recall,
+                    "f1": f1,
+                    "false_positive_rate": np.nan,
                     "pair_injected": np.nan,
                     "pair_tp": np.nan,
                     "pair_fp": np.nan,
@@ -280,8 +341,10 @@ def run_integrity_experiments() -> tuple[pd.DataFrame, pd.DataFrame]:
 
         inflated_truth = truth_by_rule["inflated_amount"]
         for method, flagged in (
-            ("z_score", flags["inflated_amount"]),
+            ("z_score", zscore_flags),
             ("modified_z_score", modified_flags),
+            ("calibrated_log", calibrated_flags),
+            ("combined", combined_amount_flags),
         ):
             counts = {
                 "injected": len(inflated_truth),
@@ -296,15 +359,44 @@ def run_integrity_experiments() -> tuple[pd.DataFrame, pd.DataFrame]:
                     "seed": seed,
                     "method": method,
                     **counts,
-                    "threshold": 3.0
-                    if method == "z_score"
-                    else MODIFIED_ZSCORE_THRESHOLD,
+                    "threshold": {
+                        "z_score": "3.0 SD",
+                        "modified_z_score": f"{MODIFIED_ZSCORE_THRESHOLD} MAD",
+                        "calibrated_log": (
+                            f"independent clean upper quantile, "
+                            f"FPR target {LOG_AMOUNT_FALSE_POSITIVE_RATE:.0%}"
+                        ),
+                        "combined": "union of all three methods",
+                    }[method],
                     "precision": counts["tp"] / (counts["tp"] + counts["fp"])
                     if counts["tp"] + counts["fp"]
                     else 0.0,
                     "recall": counts["tp"] / (counts["tp"] + counts["fn"])
                     if counts["tp"] + counts["fn"]
                     else 0.0,
+                    "f1": 2 * counts["tp"]
+                    / (2 * counts["tp"] + counts["fp"] + counts["fn"])
+                    if 2 * counts["tp"] + counts["fp"] + counts["fn"]
+                    else 0.0,
+                    "false_positive_rate": len(flagged & set(
+                        payments.loc[
+                            ~payments[
+                                [f"ground_truth_{rule}" for rule in ANOMALY_TYPES]
+                            ].any(axis=1),
+                            "payment_id",
+                        ].astype(str)
+                    ))
+                    / max(
+                        len(
+                            payments.loc[
+                                ~payments[
+                                    [f"ground_truth_{rule}" for rule in ANOMALY_TYPES]
+                                ].any(axis=1),
+                                "payment_id",
+                            ]
+                        ),
+                        1,
+                    ),
                 }
             )
 
@@ -343,6 +435,22 @@ def run_integrity_experiments() -> tuple[pd.DataFrame, pd.DataFrame]:
         clean_flagged = clean_ids & flagged_union
         clean_false_positives += len(clean_flagged)
         clean_record_count += len(clean_ids)
+        for rule in ANOMALY_TYPES:
+            clean_false_positives_by_rule[rule] += len(clean_ids & flags[rule])
+        for record in records[-len(ANOMALY_TYPES) :]:
+            record["false_positive_rate"] = len(
+                clean_ids & flags[str(record["rule"])]
+            ) / max(len(clean_ids), 1)
+        amount_flags = {
+            "z_score": zscore_flags,
+            "modified_z_score": modified_flags,
+            "calibrated_log": calibrated_flags,
+            "combined": combined_amount_flags,
+        }
+        for record in outlier_comparison_rows[-len(amount_flags) :]:
+            record["false_positive_rate"] = len(
+                clean_ids & amount_flags[str(record["method"])]
+            ) / max(len(clean_ids), 1)
         records.append(
             {
                 "seed": seed,
@@ -354,22 +462,25 @@ def run_integrity_experiments() -> tuple[pd.DataFrame, pd.DataFrame]:
                 "recall": union["tp"] / (union["tp"] + union["fn"])
                 if union["tp"] + union["fn"]
                 else 0.0,
+                "f1": 2 * union["tp"]
+                / (2 * union["tp"] + union["fp"] + union["fn"])
+                if 2 * union["tp"] + union["fp"] + union["fn"]
+                else 0.0,
+                "false_positive_rate": len(clean_flagged) / max(len(clean_ids), 1),
                 "pair_injected": np.nan,
                 "pair_tp": np.nan,
                 "pair_fp": np.nan,
                 "pair_fn": np.nan,
                 "pair_precision": np.nan,
                 "pair_recall": np.nan,
-                "clean_record_false_positive_rate": len(clean_flagged) / len(clean_ids)
-                if clean_ids
-                else 0.0,
+                "clean_record_false_positive_rate": len(clean_flagged)
+                / max(len(clean_ids), 1),
                 "multi_label_records": seed_overlap,
                 "overlap_excess_labels": int(
                     (labels_per_record - 1).clip(lower=0).sum()
                 ),
             }
         )
-
     rows: list[dict[str, Any]] = []
     for rule in ANOMALY_TYPES:
         counts = rule_counts[rule]
@@ -380,6 +491,12 @@ def run_integrity_experiments() -> tuple[pd.DataFrame, pd.DataFrame]:
             **counts,
             "precision": precision,
             "recall": recall,
+            "f1": 2 * counts["tp"]
+            / (2 * counts["tp"] + counts["fp"] + counts["fn"])
+            if 2 * counts["tp"] + counts["fp"] + counts["fn"]
+            else 0.0,
+            "false_positive_rate": clean_false_positives_by_rule[rule]
+            / max(clean_record_count, 1),
             "pair_injected": np.nan,
             "pair_tp": np.nan,
             "pair_fp": np.nan,
@@ -412,6 +529,11 @@ def run_integrity_experiments() -> tuple[pd.DataFrame, pd.DataFrame]:
             **union_counts,
             "precision": overall_precision,
             "recall": overall_recall,
+            "f1": 2 * union_counts["tp"]
+            / (2 * union_counts["tp"] + union_counts["fp"] + union_counts["fn"])
+            if 2 * union_counts["tp"] + union_counts["fp"] + union_counts["fn"]
+            else 0.0,
+            "false_positive_rate": clean_false_positives / max(clean_record_count, 1),
             "pair_injected": np.nan,
             "pair_tp": np.nan,
             "pair_fp": np.nan,
@@ -454,15 +576,32 @@ def run_integrity_experiments() -> tuple[pd.DataFrame, pd.DataFrame]:
             {
                 "method": method,
                 **counts,
-                "threshold": 3.0
-                if method == "z_score"
-                else MODIFIED_ZSCORE_THRESHOLD,
+                "threshold": {
+                    "z_score": "3.0 SD",
+                    "modified_z_score": f"{MODIFIED_ZSCORE_THRESHOLD} MAD",
+                    "calibrated_log": (
+                        f"independent clean upper quantile, "
+                        f"FPR target {LOG_AMOUNT_FALSE_POSITIVE_RATE:.0%}"
+                    ),
+                    "combined": "union of all three methods",
+                }[method],
                 "precision": counts["tp"] / (counts["tp"] + counts["fp"])
                 if counts["tp"] + counts["fp"]
                 else 0.0,
                 "recall": counts["tp"] / (counts["tp"] + counts["fn"])
                 if counts["tp"] + counts["fn"]
                 else 0.0,
+                "f1": 2 * counts["tp"]
+                / (2 * counts["tp"] + counts["fp"] + counts["fn"])
+                if 2 * counts["tp"] + counts["fp"] + counts["fn"]
+                else 0.0,
+                "false_positive_rate": np.mean(
+                    [
+                        row["false_positive_rate"]
+                        for row in outlier_comparison_rows
+                        if row["method"] == method
+                    ]
+                ),
             }
         )
     outlier_comparison = pd.DataFrame(outlier_summary_rows)
@@ -581,8 +720,18 @@ def run_experiments() -> dict[str, pd.DataFrame]:
                             "method": method,
                             "vwc": float(values["vwc"]),
                             "min_coverage": float(values["min_coverage"]),
+                            "min_positive_coverage": float(
+                                values["min_positive_coverage"]
+                            ),
                             "base_coverage": float(values["base_coverage"]),
-                            "zero_coverage_camps": int(values["zero_coverage_camps"]),
+                            "zero_allocation_camps": int(
+                                values["zero_allocation_camps"]
+                            ),
+                            "zero_allocation_pct": float(
+                                values["zero_allocation_pct"]
+                            ),
+                            "supply_violations": int(values["supply_violations"]),
+                            "demand_violations": int(values["demand_violations"]),
                         }
                     )
         for resource in config.RESOURCE_SPECS:
@@ -598,7 +747,16 @@ def run_experiments() -> dict[str, pd.DataFrame]:
     resource_frame = pd.DataFrame(resource_rows)
     seed_frame = (
         resource_frame.groupby(["seed", "supply_ratio", "method"], as_index=False)[
-            ["vwc", "min_coverage", "base_coverage", "zero_coverage_camps"]
+            [
+                "vwc",
+                "min_coverage",
+                "min_positive_coverage",
+                "base_coverage",
+                "zero_allocation_camps",
+                "zero_allocation_pct",
+                "supply_violations",
+                "demand_violations",
+            ]
         ]
         .mean()
         .sort_values(["supply_ratio", "method", "seed"])
@@ -607,7 +765,16 @@ def run_experiments() -> dict[str, pd.DataFrame]:
     summary = _seed_summary(
         seed_frame,
         ["supply_ratio", "method"],
-        ["vwc", "min_coverage", "base_coverage", "zero_coverage_camps"],
+        [
+            "vwc",
+            "min_coverage",
+            "min_positive_coverage",
+            "base_coverage",
+            "zero_allocation_camps",
+            "zero_allocation_pct",
+            "supply_violations",
+            "demand_violations",
+        ],
     ).sort_values(["supply_ratio", "method"])
 
     sensitivity_resource_frame = pd.DataFrame(sensitivity_resource_rows)
@@ -631,11 +798,20 @@ def run_experiments() -> dict[str, pd.DataFrame]:
     supply = SUPPLY_LEVELS[0] * float(demand(per_camp_seed, resource).sum())
     proposed = allocate_equity(per_camp_seed, resource, supply)
     baseline = allocate_baseline(per_camp_seed, resource, supply)
+    hybrid = allocate_hybrid(
+        per_camp_seed,
+        resource,
+        supply,
+        minimum_coverage=HYBRID_MINIMUM_COVERAGE,
+    )
     per_camp = proposed[["camp_id", "P", "D", "rank"]].rename(
         columns={"P": "priority", "D": "demand"}
     )
     per_camp["alloc_equity"] = proposed["x"].to_numpy()
     per_camp["alloc_baseline"] = baseline.set_index("camp_id").loc[
+        per_camp["camp_id"], "x"
+    ].to_numpy()
+    per_camp["alloc_hybrid"] = hybrid.set_index("camp_id").loc[
         per_camp["camp_id"], "x"
     ].to_numpy()
     per_camp = per_camp.sort_values("rank").reset_index(drop=True)
@@ -664,6 +840,7 @@ def run_experiments() -> dict[str, pd.DataFrame]:
         ("resources", "|".join(config.RESOURCE_SPECS)),
         ("supply_levels", "|".join(str(value) for value in SUPPLY_LEVELS)),
         ("allocation_floor", config.PHI),
+        ("hybrid_minimum_coverage", HYBRID_MINIMUM_COVERAGE),
         ("planning_horizon_days", config.HORIZON_DAYS),
         ("random_seed_for_per_camp_output", config.RANDOM_SEED),
     ]
@@ -713,15 +890,15 @@ def run_experiments() -> dict[str, pd.DataFrame]:
         (seed_frame["supply_ratio"] == SUPPLY_LEVELS[0])
         & (seed_frame["method"] == "proposed_no_floor")
         & (seed_frame["seed"] <= 5)
-    ][["seed", "min_coverage", "zero_coverage_camps"]]
+    ][["seed", "min_coverage", "min_positive_coverage", "zero_allocation_camps", "zero_allocation_pct"]]
     print(no_floor_first_five.to_markdown(index=False, floatfmt=".4f"))
     print(
         "\nNo-floor check: allocate_equity receives floor=0.0; its implementation uses "
         "config.PHI only when floor is None, so zero is not replaced."
     )
     print(
-        "The min_coverage metric omits zero-coverage camps; "
-        "zero_coverage_camps is reported separately."
+        "minimum coverage includes zero-coverage camps; min_positive_coverage is "
+        "reported separately for comparison."
     )
     return {
         "summary_by_supply": summary,

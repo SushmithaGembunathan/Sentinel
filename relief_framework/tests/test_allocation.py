@@ -8,6 +8,8 @@ import pytest
 
 from relief_framework import allocation, config
 from relief_framework.config import ResourceSpec
+from relief_framework.metrics import min_coverage, zero_allocation_camps
+from relief_framework.simulate import generate_camps
 
 
 @pytest.fixture
@@ -56,7 +58,7 @@ def test_worked_example(worked_example):
     assert equity["coverage"].tolist() == pytest.approx([1.0, 0.25], rel=1e-6)
 
     vwc_eq = allocation._build_result(camps, resource, P, D, equity["x"].to_numpy())
-    from relief_framework.metrics import vwc
+    from relief_framework.metrics import min_coverage, vwc, zero_allocation_camps
 
     assert vwc(camps, equity) == pytest.approx(0.682, abs=1e-3)
     assert vwc(camps, baseline) == pytest.approx(0.4000000000, rel=1e-6)
@@ -140,6 +142,8 @@ def test_zero_demand_and_floor_feasibility_and_total_supply_limit(worked_example
     assert (result["D"] == 0).all()
     assert (result["rank"] == 0).all()
     assert result["coverage"].sum() == 0.0
+    assert min_coverage(result) == 0.0
+    assert zero_allocation_camps(result) == 0
 
     tiny = allocation.allocate_equity(camps, resource, 1.0)
     assert tiny["x"].sum() <= 1.0
@@ -151,3 +155,66 @@ def test_zero_demand_and_floor_feasibility_and_total_supply_limit(worked_example
         allocation_result = allocation.allocate_equity(camps, resource, supply)
         assert allocation_result["x"].sum() <= supply
         assert allocation_result["coverage"].between(0.0, 1.0).all()
+
+
+def test_scarce_allocations_use_integer_units_and_respect_constraints(worked_example):
+    camps, resource, _ = worked_example
+    for allocator in (
+        allocation.allocate_baseline,
+        allocation.allocate_equity,
+        allocation.allocate_weighted_proportional,
+        allocation.allocate_hybrid,
+    ):
+        result = allocator(camps, resource, 301.7)
+        assert np.allclose(result["x"], np.floor(result["x"]))
+        assert result["x"].sum() <= 301.7
+        assert (result["x"] <= result["D"]).all()
+
+
+def test_floor_rounding_preserves_supply_when_lp_hits_fractional_bounds():
+    camps = generate_camps(50, np.random.default_rng(1))
+    resource = "food"
+    total_demand = allocation.demand(camps, resource).sum()
+    supply = 0.4 * total_demand
+    result = allocation.allocate_equity(camps, resource, supply)
+
+    integer_minimum = np.minimum(
+        np.ceil(config.PHI * result["D"].to_numpy() - 1e-9),
+        np.floor(result["D"].to_numpy() + 1e-9),
+    )
+    assert result["x"].sum() <= np.floor(supply + 1e-9)
+    assert (result["x"].to_numpy() >= integer_minimum).all()
+    assert (result["x"] <= result["D"]).all()
+
+
+def test_hybrid_guarantees_feasible_access_and_handles_zero_demand(worked_example):
+    camps, resource, _ = worked_example
+    result = allocation.allocate_hybrid(camps, resource, 30.0, minimum_coverage=0.05)
+    assert (result["coverage"] > 0.0).all()
+    assert zero_allocation_camps(result) == 0
+
+    camps["stock_food"] = [1000.0, 0.0]
+    zero_camp = allocation.allocate_hybrid(camps, resource, 30.0)
+    assert zero_camp.loc[zero_camp["camp_id"] == "A", "D"].iat[0] == 0
+    assert zero_camp.loc[zero_camp["camp_id"] == "A", "coverage"].iat[0] == 0
+    assert zero_camp["x"].sum() <= 30.0
+
+
+def test_vwc_excludes_zero_demand_camps_and_reports_unserved_positive_demand():
+    from relief_framework.metrics import vwc
+
+    camps = pd.DataFrame(
+        {
+            "H": [100, 100],
+            "e": [90, 10],
+            "d": [0, 0],
+            "m": [0, 0],
+            "f": [0, 0],
+        }
+    )
+    allocation_result = pd.DataFrame(
+        {"D": [0.0, 100.0], "x": [0.0, 0.0], "coverage": [0.0, 0.0]}
+    )
+    assert vwc(camps, allocation_result) == 0.0
+    assert min_coverage(allocation_result) == 0.0
+    assert zero_allocation_camps(allocation_result) == 1

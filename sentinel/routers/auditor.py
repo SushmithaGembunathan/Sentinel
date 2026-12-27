@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import RedirectResponse
@@ -12,16 +13,31 @@ from sentinel.csrf import require_csrf
 from sentinel.database import get_db
 from sentinel.deps import log_audit, require_role
 from sentinel.models import AuditLog, Disbursal, FraudFlag, User
+import pandas as pd
 from relief_framework.integrity import detect_duplicate_payments, detect_missing_assessment, detect_zscore_outliers
 
 router = APIRouter(prefix="/auditor", tags=["auditor"])
 templates = Jinja2Templates(directory="sentinel/templates")
+INTEGRITY_RESULTS = Path(__file__).resolve().parents[2] / "results" / "integrity_by_rule.csv"
 
 
 @router.get("/flags")
 def flags_page(request: Request, db: Session = Depends(get_db), user: User = Depends(require_role("auditor"))):
     flags = db.query(FraudFlag).order_by(FraudFlag.created_at.desc()).all()
-    return templates.TemplateResponse("auditor_flags.html", {"request": request, "user": user, "flags": flags})
+    benchmark = (
+        pd.read_csv(INTEGRITY_RESULTS).to_dict(orient="records")
+        if INTEGRITY_RESULTS.exists()
+        else []
+    )
+    return templates.TemplateResponse(
+        "auditor_flags.html",
+        {
+            "request": request,
+            "user": user,
+            "flags": flags,
+            "benchmark": benchmark,
+        },
+    )
 
 
 @router.post("/flags/review")

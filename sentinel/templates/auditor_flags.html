@@ -1,6 +1,26 @@
 {% extends 'base.html' %}
 {% block content %}
 <h2>Fraud flags</h2>
+{% if benchmark %}
+<h3 class="h5 mt-4">Simulated detector evaluation</h3>
+<p class="text-muted">Precision, recall, F1 and false-positive rate come from the latest seeded experiment output. They are not estimates from the live flag queue, which has no ground-truth labels.</p>
+<div class="table-responsive">
+  <table class="table table-sm table-bordered">
+    <thead><tr><th>Rule</th><th>Precision</th><th>Recall</th><th>F1</th><th>False-positive rate</th></tr></thead>
+    <tbody>
+      {% for row in benchmark %}
+      <tr>
+        <td>{{ row.rule }}</td>
+        <td>{{ '%.3f'|format(row.precision) }}</td>
+        <td>{{ '%.3f'|format(row.recall) }}</td>
+        <td>{{ '%.3f'|format(row.f1) }}</td>
+        <td>{{ '%.3f'|format(row.false_positive_rate) }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
 {% if flags %}
 <table class="table table-striped">
   <thead><tr><th>Payment</th><th>Reason</th><th>Severity</th><th>Status</th><th>Review</th></tr></thead>

@@ -1,0 +1,22 @@
+[
+  "relief_framework/tests/test_allocation.py::test_feasibility_and_bounds",
+  "relief_framework/tests/test_allocation.py::test_floor_rounding_preserves_supply_when_lp_hits_fractional_bounds",
+  "relief_framework/tests/test_allocation.py::test_hybrid_guarantees_feasible_access_and_handles_zero_demand",
+  "relief_framework/tests/test_allocation.py::test_rank_tie_breaking_and_denomination",
+  "relief_framework/tests/test_allocation.py::test_scarce_allocations_use_integer_units_and_respect_constraints",
+  "relief_framework/tests/test_allocation.py::test_vwc_excludes_zero_demand_camps_and_reports_unserved_positive_demand",
+  "relief_framework/tests/test_allocation.py::test_worked_example",
+  "relief_framework/tests/test_allocation.py::test_zero_demand_and_floor_feasibility_and_total_supply_limit",
+  "relief_framework/tests/test_allocation_service.py::test_officer_allocation_service_returns_comparable_strategies",
+  "relief_framework/tests/test_integrity.py::test_detection_metrics_include_f1_false_positive_rate_and_empty_case",
+  "relief_framework/tests/test_integrity.py::test_duplicate_detector_pairs_same_event_but_not_legitimate_new_assessment",
+  "relief_framework/tests/test_integrity.py::test_incremental_checker_flags_pair_missing_assessment_and_outlier",
+  "relief_framework/tests/test_integrity.py::test_incremental_checker_uses_bank_hash_lookup",
+  "relief_framework/tests/test_integrity.py::test_inject_anomalies_does_not_concatenate_an_empty_frame",
+  "relief_framework/tests/test_integrity.py::test_malformed_records_are_safe_or_raise_a_clear_validation_error",
+  "relief_framework/tests/test_integrity.py::test_missing_assessment_detects_blank_invalid_and_missing_columns",
+  "relief_framework/tests/test_integrity.py::test_outlier_detectors_and_independent_log_calibration",
+  "tests/test_roles.py::test_auditor_cannot_modify_camp_data_and_failed_login_is_logged",
+  "tests/test_roles.py::test_coordinator_permissions_and_audit",
+  "tests/test_roles.py::test_invalid_camp_updates_are_rejected_and_not_saved"
+]
