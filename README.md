@@ -199,12 +199,7 @@ An incremental check takes a median of 0.05 to 0.06 ms per new record (95th perc
 - Variation across simulation seeds does not capture real-world uncertainty.
 
 Results require validation on real relief records.
-
-## 9. Research Paper
-
-A conference paper describing this work is in preparation.
-
-## 10. Authors
+## 9. Authors
 
 | Name | Affiliation |
 |---|---|
